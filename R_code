@@ -1,0 +1,766 @@
+################
+# TS project
+################
+library(readxl)
+library(dplyr)
+library(data.table)
+library(tidyr)
+library(ggplot2)
+
+#######################
+# Loading all data sets
+#######################
+
+# Electricity prices
+els <- read_excel("Elspotprices.xlsx")
+els_2 <- read_excel("Els_2.xlsx")
+
+# CO2
+ets <- read.csv2("co2_allowance.csv", sep = ",")
+ets_2 <- read.csv2("co2_2026.csv", sep = ",")
+
+# Oil and political stability indexes
+oil_politics <- read.csv2("oil_geopolitics_dataset_2010_2026.csv", sep = ",", dec = ".")
+
+# EUR-US historic rate
+EUR_US <- read_excel("EUR_USD_rate.xlsx")
+
+# Gas 
+gas <- read_excel("TGK26_gas.xlsx")
+
+# Weather - avg daily temp in Stockholm
+temp <- read.csv2("Stockholm 2019-01-01 to 2025-12-31.csv", sep = ",", dec = ".")
+
+#######################
+# Cleaning ELS (Electricity price) data set
+#######################
+# calculating average DAILY price
+setDT(els)
+el_1_grouped <- els[, .(daily_avg_EUR = mean(SpotPriceEUR, na.rm= TRUE)),
+                    by = .(day = as.Date(HourUTC), PriceArea)]
+
+setDT(els_2)
+el_2_grouped <- els_2[, .(daily_avg_EUR = mean(DayAheadPriceEUR, na.rm = TRUE)),
+                      by = .(day = as.Date(TimeUTC), PriceArea)]
+
+# Binding the two data sets together, where the overlap - newer data is taken (appended last)
+el_price  <- rbindlist(list(el_1_grouped, el_2_grouped))[order(day), .SD[.N], by = .(day, PriceArea)]
+
+
+# transforming to wide format for time series analysis
+el_price_w <- dcast(el_price, day ~ PriceArea, value.var = "daily_avg_EUR")
+
+el_price_w$day <- as.Date(el_price_w$day)
+
+# Filtering out data out of scope of the study
+el_price_w[, Date := as.Date(day)]
+
+el_price_final <- el_price_w[between(day, "2019-01-01", "2025-12-31"), 
+                             .(Date, DK1, DK2, NO2, SE3, SE4)] 
+
+#-----------------------------------
+# Cleaning oil + instability data set
+# ----------------------------------
+
+# Filtering out data
+setDT(oil_politics)
+oil_filtered <- oil_politics[between(date, "2019-01-01", "2025-12-31"), 
+                             .(date, brent_price, vix, gpr_index)] #also no missing data
+# Using EUR-USD rate for oil prices
+EUR_US$USD_EUR <- 1/EUR_US$EUR_USD_rate
+setDT(EUR_US)
+
+# Date formatting
+EUR_US[, Date := as.Date(Day)]
+oil_filtered[, Date := as.Date(date)]
+
+# Merging data sets 
+oil_new <- oil_filtered[EUR_US, on = "Date", nomatch = 0][
+  , oil := USD_EUR * brent_price][
+    , .(Date, oil, vix, gpr_index)]
+
+# -------------------------------------------
+# Cleaning CO2 data 
+# -------------------------------------------
+setDT(ets)
+ets <- ets[between(X, "2019-01-01", "2025-12-31"), 
+           .(X, X.3)] 
+
+setDT(ets_2)
+ets_2 <- ets_2[between(X, "2019-01-01", "2025-12-31"), 
+               .(X, X.3)] 
+
+co2 <- rbindlist(list(ets, ets_2))
+setnames(co2, c("X", "X.3"), c("Date", "CO2"))
+
+co2[, `:=`(
+  Date = as.Date(as.character(Date)),
+  CO2  = as.numeric(CO2)
+)]
+
+
+#--------------------------
+# Weather
+#--------------------------
+
+setDT(temp)
+temp[, Date := as.Date(Day, format = "%m/%d/%Y")]
+
+temp <- temp[between(Date, as.Date("2019-01-01"), as.Date("2025-12-31")),
+             .(Date, Daily_avg_temp)]
+
+# Transforming to HDD nad CDD to avoid capturing just seasonality - helps capturing el. demand
+
+base_hdd <- 17 #Based on Copernicus recomendations
+base_cdd <- 20
+
+temp[, `:=`(
+  HDD = pmax(0, base_hdd - Daily_avg_temp),
+  CDD = pmax(0, Daily_avg_temp - base_cdd)
+)]
+
+# ---------------------------
+# Appending to one data set
+# ---------------------------
+
+joined_dt <- oil_new[temp, on = "Date"][co2, on = "Date"]
+joined_dt <- el_price_final[joined_dt, on = "Date"]
+
+
+# With gas
+joined_dt_gas <- joined_dt[between(Date, as.Date("2019-10-31"), 
+                                   as.Date("2025-12-31")), ]
+setDT(gas)
+gas[, Date := as.Date(Date)]
+joined_dt_gas <- gas[joined_dt_gas, on = "Date"]
+
+###################################
+# Weekly variables
+###################################
+library(lubridate)
+
+# Creating Year-Week id column
+joined_dt_gas[, Week_ID := floor_date(Date, unit = "week", week_start = 1)] # starts on monday
+
+# Aggregating time series
+
+weekly_dt_gas <- joined_dt_gas[, .(
+  # Mean weekly prices 
+  DK1 = mean(DK1, na.rm = TRUE),
+  DK2 = mean(DK2, na.rm = TRUE),
+  NO2 = mean(NO2, na.rm = TRUE),
+  SE3 = mean(SE3, na.rm = TRUE),
+  SE4 = mean(SE4, na.rm = TRUE),
+  oil = mean(oil, na.rm = TRUE),
+  CO2 = mean(CO2, na.rm = TRUE),
+  Gas = mean(Gas, na.rm = TRUE),
+  
+  # For HDD, CDD - averaging to get weekly demand
+  HDD = sum(HDD, na.rm = TRUE),
+  CDD = sum(CDD, na.rm = TRUE),
+  
+  # Indices - averiging
+  vix = mean(vix, na.rm = TRUE),
+  gpr_index = mean(gpr_index, na.rm = TRUE)
+), by = .(Date = Week_ID)]
+
+
+#-----------------------
+# Transforming weekly variables 
+# ----------------------
+setorder(weekly_dt_gas, Date)
+
+# Calculating log variables 
+cols_log_ret_gas <- c("DK1","DK2","NO2","SE3","SE4","oil","CO2", "Gas")
+
+weekly_dt_gas[, (paste0("log_", cols_log_ret_gas)) := lapply(.SD, function(x)
+  log(x)
+), .SDcols = cols_log_ret_gas]
+
+# Calculating log-returns for stability ----------
+
+weekly_dt_gas[, (paste0("log_ret_", cols_log_ret_gas)) := lapply(.SD, function(x)
+  log(x) - shift(log(x))
+), .SDcols = cols_log_ret_gas]
+
+# For indeces - first difference transformation
+cols_FD <- c("vix", "gpr_index")
+weekly_dt_gas[, (paste0("diff_", cols_FD)) := lapply(.SD, function(x)
+  x - shift(x)
+), .SDcols = cols_FD]
+
+# Fourier terms to capture seasonality (52.18 weeks in a year)
+weekly_dt_gas[, week_num := isoweek(Date)]
+weekly_dt_gas[, `:=`(
+  sin_52 = sin(2 * pi * week_num / 52.18),
+  cos_52 = cos(2 * pi * week_num / 52.18)
+)]
+
+DT_weekly_gas <- na.omit(weekly_dt_gas)
+
+
+########################
+# Stationarity checks
+########################
+
+# Visual checks  ----------
+
+# RAW WEEKLY VARIABLES ---------------------
+# Plot 1: Electricity (SE3)
+p1 <- ggplot(DT_weekly_gas, aes(x = Date, y = SE3)) +
+  geom_line(color = "royalblue") +
+  theme_minimal() +
+  labs(title = "Electricity prices (SE3), EUR", y = "Price", x = NULL)
+
+p2 <- ggplot(DT_weekly_gas, aes(x = Date, y = Gas)) +
+  geom_line(color = "darkgoldenrod") +
+  theme_minimal() +
+  labs(title = "Gas prices, EUR", y = "Price", x = NULL)
+
+# Plot 3: Oil
+p3 <- ggplot(DT_weekly_gas, aes(x = Date, y = oil)) + 
+  geom_line(color = "darkgreen") +
+  theme_minimal() +
+  labs(title = "Oil prices, EUR", y = "Price", x = NULL)
+
+# Plot 4: CO2
+p4 <- ggplot(DT_weekly_gas, aes(x = Date, y = CO2)) +
+  geom_line(color = "darkred") +
+  theme_minimal() +
+  labs(title = "CO2 Allowance prices, EUR", y = "Price", x = NULL)
+
+
+# This creates a 2x2 grid
+library(patchwork)
+(p1 + p2) / (p3 + p4) + 
+  plot_annotation(title = "Weekly Energy Prices",
+                  subtitle = "Weekly observations 2019-2025",
+                  theme = theme(plot.title = element_text(size = 18, face = "bold")))
+
+# LOG WEEKLY VARIABLES ---------------------
+# Plot 5: Electricity (SE3)
+p5 <- ggplot(DT_weekly_gas, aes(x = Date, y = log_SE3)) +
+  geom_line(color = "royalblue") +
+  theme_minimal() +
+  labs(title = "Electricity prices, log (SE3)", y = "Log", x = NULL)
+
+# Plot 6: Gas
+p6 <- ggplot(DT_weekly_gas, aes(x = Date, y = log_Gas)) +
+  geom_line(color = "darkgoldenrod") +
+  theme_minimal() +
+  labs(title = "Gas prices, log", y = "Log", x = NULL)
+
+# Plot 7: Oil
+p7 <- ggplot(DT_weekly_gas, aes(x = Date, y = log_oil)) + 
+  geom_line(color = "darkgreen") +
+  theme_minimal() +
+  labs(title = "Oil Price, log (EUR)", y = "Log", x = NULL)
+
+# Plot 8: CO2
+p8 <- ggplot(DT_weekly_gas, aes(x = Date, y = log_CO2)) +
+  geom_line(color = "darkred") +
+  theme_minimal() +
+  labs(title = "CO2 Allowance Prices, log", y = "Log", x = NULL)
+
+
+# This creates a 2x2 grid
+library(patchwork)
+(p5 + p6) / (p7 + p8) + 
+  plot_annotation(title = "Weekly Series of Energy Prices (log)",
+                  subtitle = "Weekly observations 2019-2025",
+                  theme = theme(plot.title = element_text(size = 18, face = "bold")))
+
+# Melted plots -----------
+plot_data_log <- melt(DT_weekly_gas, id.vars = "Date", 
+                  measure.vars = c("log_SE3", "log_Gas","log_CO2",
+                                   "log_oil"),
+                  variable.name = "Series", value.name = "Value")
+series_labels <- c(
+  log_ret_SE3     = "Electricity (SE3)",
+  log_ret_Gas     = "Gas (Dutch TTF)",
+  log_ret_CO2     = "Carbon (ETS)",
+  log_ret_oil = "Crude Oil (Brent)"
+)
+
+weekly_plot_log <- ggplot(plot_data_log, aes(x = Date, y = Value, color = Series)) +
+  geom_line(alpha = 0.8) +
+  facet_wrap(~ Series, ncol = 1, scales = "free_y", 
+             labeller = labeller(Series = series_labels)) + 
+  theme_minimal() +                                
+  labs(title = "Weekly Control Time Series (2019-2025)",
+       x = "Year", y = "Prices (Log)") +
+  theme(legend.position = "none",
+        strip.text = element_text(face = "bold", size = 10)) + 
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y")
+
+weekly_plot_log
+
+
+
+# Return plots -------------
+plot_data <- melt(DT_weekly_gas, id.vars = "Date", 
+                  measure.vars = c("log_ret_SE3", "log_ret_Gas","log_ret_CO2",
+                                   "log_ret_oil"),
+                  variable.name = "Series", value.name = "Value")
+series_labels <- c(
+  log_ret_SE3     = "Electricity (SE3)",
+  log_ret_Gas     = "Gas (Dutch TTF)",
+  log_ret_CO2     = "Carbon (ETS)",
+  log_ret_oil = "Crude Oil (Brent)"
+)
+
+weekly_plot_returns <- ggplot(plot_data, aes(x = Date, y = Value, color = Series)) +
+  geom_line(alpha = 0.8) +
+  facet_wrap(~ Series, ncol = 1, scales = "free_y", 
+             labeller = labeller(Series = series_labels)) + 
+  theme_minimal() +                                
+  labs(title = "Weekly Control Time Series (2019-2025)",
+       x = "Year", y = "Log-returns") +
+  theme(legend.position = "none",
+        strip.text = element_text(face = "bold", size = 10)) + 
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y")
+
+weekly_plot_returns
+
+
+# Control variables ----------------
+
+CONTROL_PLOT <- ggplot(DT_weekly_gas, aes(x = Date, y = HDD)) +
+  geom_line(alpha = 0.8, color = "darkcyan") +
+  theme_minimal() +
+  labs(
+    title = "Weekly HDD (2019–2025)",
+    x = "Year",
+    y = "HDD"
+  ) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y")
+
+CONTROL_PLOT
+
+#########################
+# Description tables
+#########################
+library(data.table)
+
+# Log variables
+log_vars <- c("log_Gas", "log_oil", "log_SE3", "log_CO2")
+
+log_desc <- rbindlist(lapply(log_vars, function(v) {
+  data.table(
+    Variable = v,
+    Mean = round(mean(DT_weekly_gas[[v]], na.rm = TRUE), 3),
+    SD   = round(sd(DT_weekly_gas[[v]], na.rm = TRUE),3),
+    Min  = round(min(DT_weekly_gas[[v]], na.rm = TRUE), 3),
+    Max  = round(max(DT_weekly_gas[[v]], na.rm = TRUE),3)
+  )
+}))
+
+log_desc
+
+# Levels
+vars <- c("Gas", "oil", "SE3", "CO2")
+
+desc <- rbindlist(lapply(vars, function(v) {
+  data.table(
+    Variable = v,
+    Mean = round(mean(DT_weekly_gas[[v]], na.rm = TRUE), 3),
+    SD   = round(sd(DT_weekly_gas[[v]], na.rm = TRUE),3),
+    Min  = round(min(DT_weekly_gas[[v]], na.rm = TRUE), 3),
+    Max  = round(max(DT_weekly_gas[[v]], na.rm = TRUE),3)
+  )
+}))
+
+desc
+
+##########################
+# TESTS
+######################
+# Stationarity tests: ADF, KPSS -------------
+
+library(tseries)
+library(urca)
+library(broom) 
+library(xtable)
+
+# Testing I(0) - not differenced data -----------
+# Define the variables to test
+vars_to_test_gas <- c("log_SE3", "log_CO2", "log_oil", "log_Gas")
+
+# Create an empty list to store results
+ur_results <- data.frame()
+
+
+for(v in vars_to_test_gas) {
+  # ADF Test using urca()
+  # type = trend + BIC 
+  adf_obj <- ur.df(DT_weekly_gas[[v]], type = "trend", selectlags = "BIC")
+  
+  # Extracting ADF statistic (tau3 for unit root test stat)
+  adf_stat <- adf_obj@teststat[1] 
+  adf_crit_5pct <- adf_obj@cval["tau3", "5pct"]
+  
+  is_adf_stationary <- adf_stat < adf_crit_5pct
+  
+  # KPSS Test (using ur.kpss for better detail)
+  # mu for elvel stationarity
+  kpss_obj <- ur.kpss(DT_weekly_gas[[v]], type = "mu", lags = "short")
+  
+  kpss_stat <- kpss_obj@teststat[1]
+  kpss_crit_5pct <- kpss_obj@cval[1, "5pct"]
+  
+  # For KPSS, failing to reject (stat < crit) means it IS stationary
+  is_kpss_stationary <- kpss_stat < kpss_crit_5pct
+  
+  conclusion <- ifelse(is_adf_stationary & is_kpss_stationary, "I(0)",
+                       ifelse(!is_adf_stationary & !is_kpss_stationary, "Non-stationary", "Inconclusive"))
+  
+  # Build row
+  row <- data.frame(
+    Variable = v,
+    ADF_Stat = round(adf_stat, 3),
+    ADF_Crit_5pct = adf_crit_5pct,
+    ADF_Result = ifelse(is_adf_stationary, "Reject UR", "Fail to Reject"),
+    KPSS_Stat = round(kpss_stat, 3),
+    KPSS_Crit_5pct = kpss_crit_5pct,
+    KPSS_Result = ifelse(is_kpss_stationary, "Stationary", "Non-Stationary"),
+    Final_Decision = conclusion
+  )
+  
+  ur_results <- rbind(ur_results, row)
+}
+
+# View the table
+print(ur_results)
+# Stationarity rejected by both tests
+
+
+
+# Testing I(1) - log returns ----------------
+# Define the variables to test
+vars_to_test_gas <- c("log_ret_SE3", "log_ret_CO2", "log_ret_oil", "log_ret_Gas",
+                      "HDD")
+
+# Create an empty list to store results
+ur_results <- data.frame()
+
+
+for(v in vars_to_test_gas) {
+  # ADF Test using urca()
+  # type = trend + BIC 
+  adf_obj <- ur.df(DT_weekly_gas[[v]], type = "drift", selectlags = "BIC")
+  
+  # Extracting ADF statistic (tau3 for unit root test stat)
+  adf_stat <- adf_obj@teststat[1] 
+  adf_crit_5pct <- adf_obj@cval["tau2", "5pct"]
+  
+  is_adf_stationary <- adf_stat < adf_crit_5pct
+  
+  # KPSS Test (using ur.kpss for better detail)
+  # mu for elvel stationarity
+  kpss_obj <- ur.kpss(DT_weekly_gas[[v]], type = "mu", lags = "short")
+  
+  kpss_stat <- kpss_obj@teststat[1]
+  kpss_crit_5pct <- kpss_obj@cval[1, "5pct"]
+  
+  # For KPSS, failing to reject (stat < crit) means it IS stationary
+  is_kpss_stationary <- kpss_stat < kpss_crit_5pct
+  
+  conclusion <- ifelse(is_adf_stationary & is_kpss_stationary, "I(1)",
+                       ifelse(!is_adf_stationary & !is_kpss_stationary, "Non-stationary", "Inconclusive"))
+  
+  # Build row
+  row <- data.frame(
+    Variable = v,
+    ADF_Stat = round(adf_stat, 3),
+    ADF_Crit_5pct = adf_crit_5pct,
+    ADF_Result = ifelse(is_adf_stationary, "Reject UR", "Fail to Reject"),
+    KPSS_Stat = round(kpss_stat, 3),
+    KPSS_Crit_5pct = kpss_crit_5pct,
+    KPSS_Result = ifelse(is_kpss_stationary, "Stationary", "Non-Stationary"),
+    Final_Decision = conclusion
+  )
+  
+  ur_results <- rbind(ur_results, row)
+}
+
+# View the table
+print(ur_results)
+# Stationarity confirmed by both tests, delta Y_t is I(0) 
+# Series is I(1)
+
+
+
+# ACF/PCF ---------------------------
+acf(DT_weekly_gas$log_ret_SE3, main = "ACF: SE3 Electricity Returns") 
+pacf(DT_weekly_gas$log_ret_SE3, main = "PACF: SE3 Electricity Returns") # we see negative mean osciliation - typical in energy data and 
+# a spike at latter lag (15th?), likely cause it's a seasonal
+# variable - hopefully adding seasonal dummies will fix this in VAR
+
+acf(DT_weekly_gas$log_ret_CO2, main = "ACF: CO2 Returns")
+pacf(DT_weekly_gas$log_ret_CO2, main = "PACF: CO2 Returns") #WOULD IDICATE var(1)
+
+acf(DT_weekly_gas$log_ret_oil, main = "ACF: Oil Returns")
+pacf(DT_weekly_gas$log_ret_oil, main = "PACF: Oil Returns") #MONTHLY CYCLE - every 4-5 weeks
+
+# ACF - do no decay slowly, but still have significant spikes/lags - not WN
+
+# Gas
+  acf(DT_weekly_gas$log_ret_Gas, main = "ACF: Gas Returns")
+pacf(DT_weekly_gas$log_ret_Gas, main = "PACF: Gas Returns") #Decays up to 3-5 lags
+
+
+
+# ACF(X^2) -----------
+
+# To test if ARCH would be useful to model variance
+
+acf((DT_weekly_gas$log_ret_SE3)^2) 
+acf((DT_weekly_gas$log_ret_oil)^2) 
+acf((DT_weekly_gas$log_ret_CO2)^2) 
+
+
+acf((DT_weekly_gas$log_ret_Gas)^2) 
+
+
+# Selecting VAR lag with AIC/BIC for LOGS (LEVELS)  --------------------
+endo_vars_gas <- c("log_oil", "log_Gas", "log_CO2", "log_SE3")
+endo_data_gas <- DT_weekly_gas[, ..endo_vars_gas]
+
+print(VARselect(endo_data_gas, lag.max = 20, type = "const")$selection)
+
+# AIC, HQ, FPE - 2; SC - 1
+# 2 will be chosen; but a bit low for weekly series
+
+# Johansen cointegration test for endo variables -----------
+
+# With Gas
+
+# Johansen Trace Test, K= 2 as recommended 
+jo_trace_gas <- ca.jo(endo_data_gas, type = "trace", 
+                     spec = "transitory", ecdet = "const", K = 2)
+
+summary(jo_trace_gas) # 1 cointegrated relationship
+
+
+
+# Correlation matrix -----------------------
+# correlatiion matrix
+cor_matrix <- cor(endo_data_gas, use = "complete.obs")
+round(cor_matrix, 3)
+
+library(corrplot)
+
+corrplot(cor_matrix, method = "color", type = "upper",
+         addCoef.col = "black", tl.col = "black", tl.srt = 45)
+
+
+#############################
+# VECM estimation
+#############################
+
+# Additional dummies ---------
+# Creating a crisis dummy for the 2022 shock
+DT_weekly_gas[, crisis_2022 := ifelse(Date >= "2021-09-01" & Date <= "2022-12-31", 1, 0)]
+
+# COVID outbreak dummy
+DT_weekly_gas[, covid := ifelse(Date >= "2020-03-01" & Date <= "2021-01-31", 1, 0)]
+
+# For seasonality
+DT_weekly_gas[, `:=`(
+  sin_1 = sin(2*pi*week_num/52),
+  cos_1 = cos(2*pi*week_num/52),
+  sin_2 = sin(4*pi*week_num/52),
+  cos_2 = cos(4*pi*week_num/52)
+)]
+
+DT_weekly_gas[, heating_season := ifelse(week_num %in% c(40:52, 1:12), 1, 0)]
+DT_weekly_gas[, HDD_winter := HDD * heating_season] #roughtly september to april
+DT_weekly_gas[, HDD_winter_orth := residuals(lm(HDD_winter ~ HDD))]
+
+# HDD de-seasoned
+DT_weekly_gas[, Normal_HDD := mean(HDD), by = week_num]
+DT_weekly_gas[, HDD_Shock := HDD - Normal_HDD]
+
+DT_weekly_gas[, HDD_Shock_Lag1 := shift(HDD_Shock, n = 1, type = "lag")]
+
+#DT_weekly_gasa <- na.omit(DT_weekly_gas)
+#endo_data_gas <- DT_weekly_gas[, ..endo_vars_gas]
+
+
+exo_matrix_gas <- as.matrix(DT_weekly_gas[, .(
+  #diff_vix,
+  #gpr_index,
+  crisis_2022,
+  HDD,
+  #HDD_Shock,
+  #HDD_Shock_Lag1
+  heating_season
+  #HDD_winter_orth,
+  #CDD,
+  #covid, # - no improvement
+  #sin_52, 
+  #cos_52
+)])
+
+jo_gas <- ca.jo(endo_data_gas,
+            type = "trace",
+            K = 6,
+            ecdet = "const", #constant term in cointegartion; unrestricted constant - for trending data
+            spec="transitory",
+            dumvar = exo_matrix_gas)
+
+summary(jo_gas)
+# normalized cointegration relationships (restricted VECM via OLS)
+vecm_gas <- cajorls(jo_gas, r = 1)
+
+vecm_gas #under beta - long run equilibruim, lagged
+
+summary(vecm_gas$rlm) 
+
+# VAR representation
+vecm_var_gas <- vec2var(jo_gas, r = 1)
+vecm_var_gas
+summary(vecm_var_gas)
+
+#######################################
+# Verifying model(s) - Residual analysis
+#######################################
+# Serial correlation test
+
+serial.test(vecm_var_gas, type = "PT.asymptotic")
+
+# residuals plot
+plot.ts(vecm_gas$rlm$residuals)
+acf(vecm_gas$rlm$residuals) #explain
+
+
+plot(rowSums(vecm_gas$rlm$residuals), type="l")
+
+# Nicer plot ------------
+library(tidyr)
+
+# Fixing dates
+plot_dates <- tail(DT_weekly_gas$Date, nrow(vecm_gas$rlm$residuals))
+
+# residuals to 'long' format for ggplot
+resids_df <- as.data.frame(vecm_gas$rlm$residuals)
+resids_df$Date <- plot_dates
+
+resids_long <- pivot_longer(resids_df, cols = -Date, names_to = "Variable", values_to = "Residual")
+
+# Plot with facets
+ggplot(resids_long, aes(x = Date, y = Residual)) +
+  geom_line(color = "grey30", linewidth = 0.5) +
+  facet_wrap(~Variable, scales = "free_y", ncol = 2) + 
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed", alpha = 0.5) +
+  labs(
+    title = "Individual Residual Series",
+    subtitle = "Visual evidence of volatility clustering (ARCH effects) across markets",
+    x = "Year",
+    y = "Residual"
+  ) +
+  theme_bw()
+
+
+
+# Heteroskedasticity -------
+arch.test(vecm_var_gas, lags.multi = 10) #heteroskedasticity present - use robust errors
+
+# Check for volatility patterns
+resids_sq <- (vecm_gas$rlm$residuals)^2
+acf(resids_sq, main="Squared Residuals ACF - SE3")
+
+# Normality test,  Jarque-Bera test, depends on ordering of variables
+normality.test(vecm_var_gas) #rejects normality
+
+
+# VAR representation
+
+irf_co2_gas <- irf(vecm_var_gas, impulse = "log_CO2", response = "log_SE3", 
+                   n.ahead = 24, boot = TRUE, runs = 1000, ortho = TRUE)
+
+# Shock in Oil -> Response in SE3
+irf_oil_gas <- irf(vecm_var_gas, impulse = "log_oil", response = "log_SE3", 
+                   n.ahead = 24, boot = TRUE, runs = 1000, ortho = TRUE)
+
+irf_gas <- irf(vecm_var_gas, impulse = "log_Gas", response = "log_SE3", 
+                       n.ahead = 24, boot = TRUE, runs = 1000, ortho = TRUE)
+
+irf_oil_co2gas <- irf(vecm_var_gas, impulse = "log_oil", response = "log_CO2", 
+               n.ahead = 24, boot = TRUE, runs = 1000, ortho = TRUE)
+
+irf_oil_gas_gas <- irf(vecm_var_gas, impulse = "log_oil", response = "log_Gas", 
+                      n.ahead = 24, boot = TRUE, runs = 1000, ortho = TRUE)
+
+
+irf_gas_co2 <- irf(vecm_var_gas, impulse = "log_Gas", response = "log_CO2", 
+                       n.ahead = 24, boot = TRUE, runs = 1000, ortho = TRUE)
+
+
+# Plotting
+par(mfrow=c(3,1))
+plot(irf_co2_gas, main = "Shock from Carbon to Electricity") #very wide CI
+plot(irf_oil_gas, main = "Shock from Oil to Electricity")
+plot(irf_gas, main = "Shock from Gas to Electricity")
+plot(irf_oil_co2gas, main = "Shock from Oil to Carbon")
+plot(irf_gas_co2, main = "Shock from Gas to Carbon")
+
+plot(irf_oil_gas_gas, main = "Shock from Oil to Gas")
+
+# VIF check - multicolinearity for exo ---------
+library(car)
+# fake linear model to check VIF
+fake_lm <- lm(log_SE3 ~ HDD + crisis_2022 + heating_season, data = DT_weekly_gas)
+vif(fake_lm) 
+# All good
+
+# FEVD ------------
+fevd_res <- fevd(vecm_var_gas, n.ahead = 12)
+
+plot(fevd_res)
+
+# Granger causality Toda–Yamamoto approach ----------
+m <- 1 # max cointegration order
+p_over <- 6
+
+# building VAR in levels - base
+DT_weekly_gas[, `:=`(gas.l7 = shift(Gas, 7),
+                 SE3.l7 = shift(SE3, 7),
+                 oil.l7 = shift(oil, 7),
+                 CO2.l7 = shift(CO2, 7)
+                 )]
+
+endo_vars_gas <- c("log_oil", "log_Gas", "log_CO2", "log_SE3")
+endo_data_gas <- DT_weekly_gas[, ..endo_vars_gas]
+
+# building VAR with extra lags
+var_ty <- VAR(endo_data_gas,
+              p = p_over + m,
+              type = "const", exogen = exo_matrix_gas)
+
+# Wald test for only p lags:
+
+block_test <- function(model, equation, vars, lags = 6) {
+  
+  restrictions <- unlist(lapply(vars, function(v) {
+    paste0(v, ".l", 1:lags, " = 0")
+  }))
+  
+  linearHypothesis(
+    model$varresult[[equation]],
+    restrictions
+  )
+}
+
+# Other variables - CO2
+block_test(
+  var_ty,
+  "log_CO2",
+  c("log_Gas", "log_oil", "log_SE3"),
+  lags = 6
+)
+
+# NO GRANGER CAUSALITY
+
+
+)
